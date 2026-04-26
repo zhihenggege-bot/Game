@@ -13,17 +13,17 @@ extern "C" {
 #define TFT_WIDTH   240
 #define TFT_HEIGHT  320
 
-/* 常用颜色 RGB565 —— INVON 模式下取反，使实际显示颜色正确 */
-#define BLACK   0xFFFF
-#define WHITE   0x0000
-#define RED     0x07FF   /* ~0xF800 */
-#define GREEN   0xF81F   /* ~0x07E0 */
-#define BLUE    0xFFE0   /* ~0x001F */
-#define YELLOW  0x001F   /* ~0xFFE0 */
-#define CYAN    0xF800   /* ~0x07FF */
-#define MAGENTA 0x07E0   /* ~0xF81F */
-#define ORANGE  0x02DF   /* ~0xFD20 */
-#define GRAY    0x7BEF   /* ~0x8410 */
+/* 常用颜色 RGB565（标准编码，配合 INVOFF） */
+#define BLACK   0x0000
+#define WHITE   0xFFFF
+#define RED     0xF800
+#define GREEN   0x07E0
+#define BLUE    0x001F
+#define YELLOW  0xFFE0
+#define CYAN    0x07FF
+#define MAGENTA 0xF81F
+#define ORANGE  0xFD20
+#define GRAY    0x8410
 
 /* GPIO 控制宏 */
 #define TFT_CS_LOW()    HAL_GPIO_WritePin(CS_TFT_GPIO_Port, CS_TFT_Pin, GPIO_PIN_RESET)

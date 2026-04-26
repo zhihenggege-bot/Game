@@ -194,7 +194,7 @@ void TFT_Init(void)
     { static const uint8_t d[] = {0x0C, 0x0C, 0x00, 0x33, 0x33};
       TFT_WriteDataBuf(d, sizeof(d)); }
 
-    /* 0x20 INVOFF / 0x21 INVON: 根据实际图像数据选择，数据为正常RGB565用INVOFF */
+    /* 正常 RGB565 数据应关闭反显（INVOFF） */
 
     TFT_WriteCmd(0xB7);   /* Gate control */
     TFT_WriteData8(0x56);
@@ -242,7 +242,7 @@ void TFT_Init(void)
     TFT_WriteCmd(0xE7);   /* SPI2 enable */
     TFT_WriteData8(0x00);
 
-    TFT_WriteCmd(0x21);   /* INVON - Flash 数据以 INVON 模式编码，必须开启 */
+    TFT_WriteCmd(0x20);   /* INVOFF - 正常 RGB565 显示 */
     TFT_WriteCmd(0x29);   /* DISPON */
     HAL_Delay(50);
 
@@ -251,7 +251,7 @@ void TFT_Init(void)
     TFT_WriteCmd(0x51);   /* WRDISBV: 内容亮度最大 */
     TFT_WriteData8(0xFF);
 
-    TFT_Clear(BLACK);   /* BLACK(0xFFFF)+INVON=显示黑色 */
+    TFT_Clear(BLACK);   /* 黑底 */
 }
 
 /* ============================================================

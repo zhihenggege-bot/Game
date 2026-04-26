@@ -26,6 +26,10 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "MPU6050.h"
+#include "tft.h"
+#include "w25qxx.h"
+#include "flash_loader.h"
+#include "game_fsm.h"
 #include <stdio.h>
 /* USER CODE END Includes */
 
@@ -50,6 +54,7 @@
 uint8_t ID;
 int16_t AX, AY, AZ, GX, GY, GZ;
 int16_t AZ_prev = 0;
+static uint8_t s_mpu_ok = 0;   /* MPU6050 是否成功初始化 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -66,7 +71,151 @@ int __io_putchar(int ch)
     HAL_UART_Transmit(&huart1, (uint8_t *)&ch, 1, HAL_MAX_DELAY);
     return ch;
 }
+
+extern DMA_HandleTypeDef hdma_spi3_tx;
+static volatile uint8_t tft_tx_done   = 0;
+static volatile uint8_t flash_rx_done = 0;
+
+/* SPI3 TX DMA 完成（TFT 一块发完） */
+void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
+{
+    if (hspi->Instance == SPI3)
+        tft_tx_done = 1;
+}
+
+/* SPI1 RX DMA 完成（Flash 一块读完），拉高 Flash CS */
+void HAL_SPI_RxCpltCallback(SPI_HandleTypeDef *hspi)
+{
+    if (hspi->Instance == SPI1) {
+        W25Q_ReadDMA_Finish();   /* CS_HIGH */
+        flash_rx_done = 1;
+    }
+}
+
+/* UART2 单字节接收完成：转发给 FSM，然后重启下一次接收 */
+static uint8_t s_uart2_rx_byte = 0;
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+    if (huart->Instance == USART2) {
+        FSM_OnUart2Byte(s_uart2_rx_byte);
+        HAL_UART_Receive_IT(&huart2, &s_uart2_rx_byte, 1);
+    }
+}
 /* USER CODE END 0 */
+
+/**
+ * @brief  从 W25Q64 读取一帧并推送到 TFT（纯 polling，无 DMA）
+ */
+void TFT_ShowImage(uint8_t gif_idx, uint8_t frame_idx)
+{
+    static uint8_t buf[4096];
+
+    uint32_t base      = W25Q_GifFrameAddr(gif_idx, frame_idx);
+    uint32_t remaining = GIF_FRAME_SIZE_RAW;
+    uint32_t offset    = 0;
+
+    TFT_BeginFullscreen();
+    TFT_CS_LOW();
+    TFT_DC_HIGH();
+
+    while (remaining > 0) {
+        uint16_t sz = (remaining > sizeof(buf)) ? (uint16_t)sizeof(buf) : (uint16_t)remaining;
+        W25Q_Read(base + offset, buf, sz);
+        HAL_SPI_Transmit(&hspi3, buf, sz, HAL_MAX_DELAY);
+        offset    += sz;
+        remaining -= sz;
+    }
+
+    TFT_CS_HIGH();
+}
+
+/**
+ * @brief  底部 4 行紧凑数据条（y=284~319，每行 8px，FONT_SIZE_1）
+ *         300ms 节流，直接覆写（不清屏），避免闪烁
+ *         IDLE       : 6轴原始数据 + 等待提示
+ *         ANNOUNCING/DETECTING : 当前关姿态判定（绿=满足，红=不满足）
+ *         SUCCESS/ALL_DONE : 仅显示原始值，不干扰成功动画
+ */
+static void draw_mpu_overlay(int16_t ax, int16_t ay, int16_t az,
+                              int16_t gx, int16_t gy, int16_t gz)
+{
+    static uint32_t   s_ov_ts    = 0;
+    static FsmState_t s_ov_last  = (FsmState_t)0xFF;
+
+    uint32_t   now   = HAL_GetTick();
+    FsmState_t st    = FSM_GetState();
+    uint8_t    level = FSM_GetLevel();
+
+    /* 300ms 节流；状态切换时立即刷新 */
+    if (now - s_ov_ts < 300U && st == s_ov_last) return;
+    s_ov_ts   = now;
+    s_ov_last = st;
+
+    /* ── 4行布局（y=284/292/300/310）── */
+    char ln[4][42];
+
+    /* 行0/1：始终显示 6 轴原始数据，固定宽度避免残影 */
+    snprintf(ln[0], sizeof(ln[0]), "AX:%+5d AY:%+5d AZ:%+5d", (int)ax, (int)ay, (int)az);
+    snprintf(ln[1], sizeof(ln[1]), "GX:%+5d GY:%+5d GZ:%+5d", (int)gx, (int)gy, (int)gz);
+
+    /* 行2/3：根据状态显示不同内容 */
+    if (st == FSM_IDLE) {
+        snprintf(ln[2], sizeof(ln[2]), "Status: IDLE  wait READY");
+        ln[3][0] = '\0';
+
+    } else if (st == FSM_ANNOUNCING || st == FSM_DETECTING) {
+        uint8_t ok = 0;
+        switch (level) {
+        case 0:  /* 向前推 AX>800 AY<500 AZ>1600 */
+            ok = (ax > 800 && ay < 500 && az > 1600);
+            snprintf(ln[2], sizeof(ln[2]), "Lv1:AX>800%c AY<500%c AZ>1600%c",
+                ax>800?'+':'-', ay<500?'+':'-', az>1600?'+':'-');
+            break;
+        case 1:  /* 向上举 AX>1800 -100<AY<1000 -500<AZ<1300 */
+            ok = (ax > 1800 && ay > -100 && ay < 1000 && az > -500 && az < 1300);
+            snprintf(ln[2], sizeof(ln[2]), "Lv2:AX>1800%c AY[-100~1000]%c AZ%c",
+                ax>1800?'+':'-', (ay>-100&&ay<1000)?'+':'-',
+                (az>-500&&az<1300)?'+':'-');
+            break;
+        case 2:  /* 握手 AX<-800 AY>1000 -500<AZ<1200 */
+            ok = (ax < -800 && ay > 1000 && az > -500 && az < 1200);
+            snprintf(ln[2], sizeof(ln[2]), "Lv3:AX<-800%c AY>1000%c AZ%c",
+                ax<-800?'+':'-', ay>1000?'+':'-',
+                (az>-500&&az<1200)?'+':'-');
+            break;
+        case 3:  /* 拍手 AY>1200 瞬间冲击 */
+            ok = (ay > 1200);
+            snprintf(ln[2], sizeof(ln[2]), "Lv4:AY>1200%c  (clap impulse)",
+                ay>1200?'+':'-');
+            break;
+        default:
+            snprintf(ln[2], sizeof(ln[2]), "Lv?");
+            break;
+        }
+        snprintf(ln[3], sizeof(ln[3]), ok ? "  >> IN RANGE <<            "
+                                          : "  -- out of range --        ");
+
+    } else if (st == FSM_SUCCESS) {
+        snprintf(ln[2], sizeof(ln[2]), "  ** Lv%d SUCCESS! **       ", level + 1);
+        ln[3][0] = '\0';
+
+    } else { /* FSM_ALL_DONE */
+        snprintf(ln[2], sizeof(ln[2]), "  ** ALL DONE! **           ");
+        ln[3][0] = '\0';
+    }
+
+    /* ── 输出 4 行，背景填黑自动覆盖旧数据 ── */
+    uint16_t y = 284;
+    TFT_DrawString(0, y,      ln[0], YELLOW, BLACK, FONT_SIZE_1);
+    TFT_DrawString(0, y +  8, ln[1], CYAN,   BLACK, FONT_SIZE_1);
+    if (ln[2][0])
+        TFT_DrawString(0, y + 16, ln[2],
+                       (st==FSM_IDLE) ? WHITE : YELLOW, BLACK, FONT_SIZE_1);
+    if (ln[3][0]) {
+        uint8_t in_range = (ln[3][1] == '>');
+        TFT_DrawString(0, y + 24, ln[3], in_range ? GREEN : RED, BLACK, FONT_SIZE_1);
+    }
+}
 
 /**
   * @brief  The application entry point.
@@ -97,15 +246,39 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  /* [DEBUG] 立即开背光 + 闪3下 LED 验证 MCU 在跑 */
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_SET); /* BL ON (active-HIGH) */
+  for (int _i = 0; _i < 3; _i++) {
+      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_RESET); HAL_Delay(150);
+      HAL_GPIO_WritePin(GPIOC, GPIO_PIN_13, GPIO_PIN_SET);  HAL_Delay(150);
+  }
   MX_I2C1_Init();
   MX_SPI1_Init();
+  MX_SPI3_Init();
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
-  MX_SPI3_Init();
   /* USER CODE BEGIN 2 */
   MPU6050_Init();
   ID = MPU6050_GetID();
-  printf("MPU6050 ID: 0x%02X\r\n", ID);
+  s_mpu_ok = (ID == 0x68);   /* WHO_AM_I 正常返回 0x68 */
+  printf("MPU6050 ID: 0x%02X %s\r\n", ID, s_mpu_ok ? "OK" : "NOT FOUND");
+  uint8_t w25q_ok = W25Q_Init();
+  uint32_t flash_id = W25Q_ReadID();
+  printf("W25Q ID: 0x%06lX %s\r\n", flash_id, w25q_ok ? "OK" : "FAIL");
+  /* 读 Flash 前4字节确认是否有图像数据 */
+  uint8_t fhdr[4] = {0};
+  W25Q_Read(0, fhdr, 4);
+  printf("Flash[0..3]: %02X %02X %02X %02X\r\n", fhdr[0], fhdr[1], fhdr[2], fhdr[3]);
+  FlashLoader_Run(); /* 2s 内有握手则进烧录模式，否则继续 */
+  TFT_Init();
+  /* [DIAG] INVON模式：WHITE(0x0000)+INVON=白, RED(0x07FF)+INVON=红, BLUE(0xFFE0)+INVON=蓝 */
+  TFT_Clear(WHITE);  HAL_Delay(2000);
+  TFT_Clear(RED);    HAL_Delay(2000);
+  TFT_Clear(BLUE);   HAL_Delay(2000);
+  TFT_ShowImage(0, 0);
+  printf("TFT_ShowImage done\r\n");
+  FSM_Init();           /* 启动游戏状态机 */
+  HAL_UART_Receive_IT(&huart2, &s_uart2_rx_byte, 1); /* 启动 UART2 中断接收 */
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -113,113 +286,13 @@ int main(void)
   while (1)
   {
     /* USER CODE END WHILE */
-
     /* USER CODE BEGIN 3 */
-    MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ);
-    //printf("AccX:%6d  AccY:%6d  AccZ:%6d  GyroX:%6d  GyroY:%6d  GyroZ:%6d\r\n",
-        //   AX, AY, AZ, GX, GY, GZ);
-
-      //printf("AccX:%6d  AccY:%6d  AccZ:%6d \r\n",
-         //       AX, AY, AZ);
-    /* 手势检测：四种手势
-     *
-     * 向前推: AX > 800, AY < 200, AZ > 1600（静态姿态，手臂前伸重力分量）
-     * 向上举: AX > 1800, AY > 400, 200 < AZ < 1000（静态姿态持续 1s）
-     * 握手:   GY 在 1500ms 窗口内方向交替 ≥ 4 次（幅值 400~2500）
-     *         且 arm_lifted == 0
-     * 拍手:   AY 瞬间冲击（ay_delta > 600 且 AY > 1200，排除姿态漂移持续高值）
-     *         且 arm_lifted == 0
-     *
-     * 姿态区分依据（实测）：
-     *   - 静止/前推姿态：AccZ ~2000（重力主要在 Z 轴）
-     *   - 举手后姿态：AccZ ~0（手臂侧举，重力转移到 AX/AY）
-     *   - 握手姿态：AccX < -800, AccY > 1000, AccZ ~0（已侧举手臂握手）
-     *   因此 AccZ < 1000 可以识别"已侧举"状态，排除握手产生的大 GY 误触发向上举 */
-    {
-        static uint32_t last_push_tick     = 0;
-        static uint32_t last_lift_tick     = 0;
-        static uint32_t last_shake_tick    = 0;
-        static uint32_t last_clap_tick     = 0;
-        static int8_t   gy_sign_prev       = 0;
-        static uint8_t  shake_count        = 0;
-        static uint32_t shake_window_start = 0;
-        static uint8_t  arm_lifted         = 0;  /* 手臂举起状态标志 */
-        static int16_t  AY_prev_clap       = 0;  /* 拍手变化率检测用 */
-
-        uint32_t now = HAL_GetTick();
-
-        /* 向前推：AX > 800, AY < 200, AZ > 1600，500ms 防抖 */
-        if (AX > 800 && AY < 500 && AZ > 1600 && now - last_push_tick > 500) {
-            printf("\xF0\x9F\x9A\xA9 \xE5\x90\x91\xE5\x89\x8D\xE6\x8E\xA8\r\n");
-            last_push_tick = now;
-        }
-
-        /* 向上举（静态姿态持续 1s）：
-         * AX > 1800, -100 < AY < 1000, -500 < AZ < 1300 同时成立 */
-        {
-            static uint32_t lift_zone_start = 0;
-            static uint8_t  in_lift_zone    = 0;
-
-            int8_t pose_ok = (AX > 1800 && AY > -100 && AY < 1000 && AZ > -500 && AZ < 1300);
-
-            if (pose_ok) {
-                if (!in_lift_zone) {
-                    lift_zone_start = now;
-                    in_lift_zone    = 1;
-                } else if (now - lift_zone_start >= 1000 && now - last_lift_tick > 2000) {
-                    printf("\xF0\x9F\x9A\xA9 \xE5\x90\x91\xE4\xB8\x8A\xE4\xB8\xBE\r\n");
-                    last_lift_tick = now;
-                    arm_lifted     = 1;
-                    shake_count    = 0;
-                    gy_sign_prev   = 0;
-                }
-            } else {
-                in_lift_zone = 0;
-            }
-        }
-
-        /* 手臂放下：AZ 回升 > 1500（重力重新回到 Z 轴），且距上次触发 > 1.5s */
-        if (arm_lifted && AZ > 1500 && now - last_lift_tick > 1500) {
-            arm_lifted = 0;
-        }
-
-        /* 握手：AX < -800, AY > 1000, -500 < AZ < 1200，持续 1s
-         * arm_lifted 期间不检测 */
-        if (!arm_lifted) {
-            static uint32_t shake_zone_start = 0;
-            static uint8_t  in_shake_zone    = 0;
-
-            int8_t shake_ok = (AX < -800 && AY > 1000 && AZ > -500 && AZ < 1200);
-
-            if (shake_ok) {
-                if (!in_shake_zone) {
-                    shake_zone_start = now;
-                    in_shake_zone    = 1;
-                } else if (now - shake_zone_start >= 1000 && now - last_shake_tick > 2000) {
-                    printf("\xF0\x9F\x9A\xA9 \xE6\x8F\xA1\xE6\x89\x8B\r\n");
-                    last_shake_tick = now;
-                }
-            } else {
-                in_shake_zone = 0;
-            }
-        }
-
-        /* 拍手：AY 瞬间冲击（ay_delta > 600 且 AY > 1200）
-         * 举手后的静态姿态 AY 持续高值但 delta ≈ 0，不会触发
-         * arm_lifted 期间不检测，排除举手本身的 AY 跳变 */
-        {
-            int16_t ay_delta = AY - AY_prev_clap;
-            if (!arm_lifted && ay_delta > 600 && AY > 1200 && now - last_clap_tick > 500) {
-                printf("\xF0\x9F\x9A\xA9 \xE6\x8B\x8D\xE6\x89\x8B\r\n");
-                last_clap_tick = now;
-            }
-            AY_prev_clap = AY;
-        }
-    }
-    AZ_prev = AZ;
-
+    if (s_mpu_ok)
+        MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ);
+    FSM_Tick(AX, AY, AZ);
+    draw_mpu_overlay(AX, AY, AZ, GX, GY, GZ);
     HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
-    HAL_Delay(100);
+    HAL_Delay(20);   /* 约 50Hz 主循环 */
   }
   /* USER CODE END 3 */
 }

@@ -57,14 +57,14 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
-#define F_CS_Pin GPIO_PIN_4
-#define F_CS_GPIO_Port GPIOA
 #define CS_TFT_Pin GPIO_PIN_12
 #define CS_TFT_GPIO_Port GPIOB
 #define CS_FONT_Pin GPIO_PIN_13
 #define CS_FONT_GPIO_Port GPIOB
 #define BL_Pin GPIO_PIN_14
 #define BL_GPIO_Port GPIOB
+#define F_CS_Pin GPIO_PIN_4
+#define F_CS_GPIO_Port GPIOA
 #define DC_Pin GPIO_PIN_8
 #define DC_GPIO_Port GPIOA
 #define RST_Pin GPIO_PIN_15

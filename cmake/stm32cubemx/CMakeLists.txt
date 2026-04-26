@@ -29,6 +29,10 @@ set(MX_Application_Src
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/sysmem.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/syscalls.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/MPU6050.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/tft.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/w25qxx.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/flash_loader.c
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../Core/Src/game_fsm.c
     ${CMAKE_CURRENT_SOURCE_DIR}/../../startup_stm32f411xe.s
 )
 

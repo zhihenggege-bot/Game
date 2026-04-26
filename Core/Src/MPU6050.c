@@ -8,14 +8,14 @@
 static void MPU6050_WriteReg(uint8_t RegAddress, uint8_t Data)
 {
     HAL_I2C_Mem_Write(&hi2c1, MPU6050_ADDRESS, RegAddress,
-                      I2C_MEMADD_SIZE_8BIT, &Data, 1, HAL_MAX_DELAY);
+                      I2C_MEMADD_SIZE_8BIT, &Data, 1, 100);
 }
 
 static uint8_t MPU6050_ReadReg(uint8_t RegAddress)
 {
-    uint8_t Data;
+    uint8_t Data = 0;
     HAL_I2C_Mem_Read(&hi2c1, MPU6050_ADDRESS, RegAddress,
-                     I2C_MEMADD_SIZE_8BIT, &Data, 1, HAL_MAX_DELAY);
+                     I2C_MEMADD_SIZE_8BIT, &Data, 1, 100);
     return Data;
 }
 

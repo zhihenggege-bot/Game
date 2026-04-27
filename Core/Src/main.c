@@ -103,6 +103,18 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 }
 /* USER CODE END 0 */
 
+static void print_tft_pin_states(const char *tag)
+{
+    printf("[GPIO] %s CS=%d FONT_CS=%d DC=%d RST=%d BL=%d LED=%d\r\n",
+           tag,
+           (int)HAL_GPIO_ReadPin(CS_TFT_GPIO_Port, CS_TFT_Pin),
+           (int)HAL_GPIO_ReadPin(CS_FONT_GPIO_Port, CS_FONT_Pin),
+           (int)HAL_GPIO_ReadPin(DC_GPIO_Port, DC_Pin),
+           (int)HAL_GPIO_ReadPin(RST_GPIO_Port, RST_Pin),
+           (int)HAL_GPIO_ReadPin(BL_GPIO_Port, BL_Pin),
+           (int)HAL_GPIO_ReadPin(GPIOC, GPIO_PIN_13));
+}
+
 /**
  * @brief  从 W25Q64 读取一帧并推送到 TFT（纯 polling，无 DMA）
  */
@@ -115,18 +127,14 @@ void TFT_ShowImage(uint8_t gif_idx, uint8_t frame_idx)
     uint32_t offset    = 0;
 
     TFT_BeginFullscreen();
-    TFT_CS_LOW();
-    TFT_DC_HIGH();
 
     while (remaining > 0) {
         uint16_t sz = (remaining > sizeof(buf)) ? (uint16_t)sizeof(buf) : (uint16_t)remaining;
         W25Q_Read(base + offset, buf, sz);
-        HAL_SPI_Transmit(&hspi3, buf, sz, HAL_MAX_DELAY);
+        TFT_PushPixels(buf, sz);
         offset    += sz;
         remaining -= sz;
     }
-
-    TFT_CS_HIGH();
 }
 
 /**
@@ -258,6 +266,12 @@ int main(void)
   MX_USART1_UART_Init();
   MX_USART2_UART_Init();
   /* USER CODE BEGIN 2 */
+  printf("\r\n[BOOT] System start\r\n");
+  printf("[BOOT] SYSCLK=100MHz HCLK=%lu PCLK1=%lu PCLK2=%lu\r\n",
+         HAL_RCC_GetHCLKFreq(),
+         HAL_RCC_GetPCLK1Freq(),
+         HAL_RCC_GetPCLK2Freq());
+  print_tft_pin_states("after peripheral init");
   MPU6050_Init();
   ID = MPU6050_GetID();
   s_mpu_ok = (ID == 0x68);   /* WHO_AM_I 正常返回 0x68 */
@@ -269,14 +283,33 @@ int main(void)
   uint8_t fhdr[4] = {0};
   W25Q_Read(0, fhdr, 4);
   printf("Flash[0..3]: %02X %02X %02X %02X\r\n", fhdr[0], fhdr[1], fhdr[2], fhdr[3]);
-  FlashLoader_Run(); /* 2s 内有握手则进烧录模式，否则继续 */
+  print_tft_pin_states("before TFT_Init");
   TFT_Init();
-  /* [DIAG] INVON模式：WHITE(0x0000)+INVON=白, RED(0x07FF)+INVON=红, BLUE(0xFFE0)+INVON=蓝 */
-  TFT_Clear(WHITE);  HAL_Delay(2000);
-  TFT_Clear(RED);    HAL_Delay(2000);
-  TFT_Clear(BLUE);   HAL_Delay(2000);
-  TFT_ShowImage(0, 0);
-  printf("TFT_ShowImage done\r\n");
+  print_tft_pin_states("after TFT_Init");
+  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_SET);
+
+  /* 彩色屏幕测试 - 240x320分辨率 */
+  printf("[TEST] Fill RED\r\n");
+  TFT_Clear(RED);
+  HAL_Delay(1000);
+
+  printf("[TEST] Fill GREEN\r\n");
+  TFT_Clear(GREEN);
+  HAL_Delay(1000);
+
+  printf("[TEST] Fill BLUE\r\n");
+  TFT_Clear(BLUE);
+  HAL_Delay(1000);
+
+  printf("[TEST] Fill WHITE\r\n");
+  TFT_Clear(WHITE);
+  HAL_Delay(1000);
+
+  printf("[TEST] Fill BLACK + text\r\n");
+  TFT_Clear(BLACK);
+  TFT_DrawString(36, 120, "hello", WHITE, BLACK, FONT_SIZE_2);
+  TFT_DrawString(36, 144, "world", WHITE, BLACK, FONT_SIZE_2);
+  printf("[BOOT] hello world drawn\r\n");
   FSM_Init();           /* 启动游戏状态机 */
   HAL_UART_Receive_IT(&huart2, &s_uart2_rx_byte, 1); /* 启动 UART2 中断接收 */
   /* USER CODE END 2 */
@@ -287,10 +320,22 @@ int main(void)
   {
     /* USER CODE END WHILE */
     /* USER CODE BEGIN 3 */
+    static uint32_t s_hb_ts = 0;
     if (s_mpu_ok)
         MPU6050_GetData(&AX, &AY, &AZ, &GX, &GY, &GZ);
     FSM_Tick(AX, AY, AZ);
     draw_mpu_overlay(AX, AY, AZ, GX, GY, GZ);
+    if (HAL_GetTick() - s_hb_ts >= 1000U) {
+        s_hb_ts = HAL_GetTick();
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_14, GPIO_PIN_SET);
+        printf("[HB] tick=%lu state=%d level=%u AX=%d AY=%d AZ=%d SPI3_state=%d SPI3_err=0x%08lX\r\n",
+               s_hb_ts,
+               (int)FSM_GetState(),
+               (unsigned)FSM_GetLevel(),
+               AX, AY, AZ,
+               (int)HAL_SPI_GetState(&hspi3),
+               (unsigned long)hspi3.ErrorCode);
+    }
     HAL_GPIO_TogglePin(GPIOC, GPIO_PIN_13);
     HAL_Delay(20);   /* 约 50Hz 主循环 */
   }
